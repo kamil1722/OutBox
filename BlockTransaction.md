@@ -1,46 +1,21 @@
-# Альтернативы высоким уровням изоляции в C# + PostgreSQL
+# Управление конкурентным доступом
 
-Вместо перевода транзакций в `Repeatable Read` или `Serializable` (и борьбы с ошибками сериализации `40001`), конкурентный доступ можно контролировать точечно поверх стандартного `Read Committed` через `IDbContextFactory`.
+Postgres по стандарту имеет три уровня изоляции  `Read Committed `, ` Repeatable Read ` и  `Serializable `, эти три уровня уровня предлагают разную защиту от гонок, но в мире корпоративного программирования есть различные ограничения изменения базы данных в силе дороговизны изменений и их неуместности. Так , например, делать уровень изоляции транзакций БД из  `Read Committed ` в  `Repeatable Read ` или  `Serializable ` для одно метода может быть дорого и архитектурно неуместно.  Вместо перевода транзакций в `Repeatable Read` или `Serializable` , конкурентный доступ можно контролировать точечно поверх стандартного `Read Committed` используя, EF Core и фабрику `IDbContextFactory`.
 
 ---
 
-## 1. Пессимистичная блокировка (Pessimistic Locking)
+## 1. Блокировки на уровне строк
 
 Используется при высокой конкуренции за одни и те же строки, когда конфликты происходят постоянно и ретраи обходятся дорого.
-
-### `SELECT ... FOR UPDATE` и `FOR NO KEY UPDATE`
 Блокирует выбранные строки до конца транзакции (`tx.CommitAsync`). Остальные поды ждут её завершения.
+
 * `FOR UPDATE` — полная блокировка строки.
 * `FOR NO KEY UPDATE` — блокирует изменение строки, но разрешает другим транзакциям вставлять дочерние записи по `FOREIGN KEY`.
+* `SKIP LOCKED` — позволяет воркерам забирать свободные строки, пропуская те, которые уже заблокированы другими подами.
 
 ```csharp
 await using var db = await _contextFactory.CreateDbContextAsync(ct);
-await using var tx = await db.Database.BeginTransactionAsync(ct);
-
-// Блокируем строку до завершения транзакции
-var account = await db.Accounts
-    .FromSqlInterpolated($"""
-        SELECT * FROM public.accounts
-        WHERE "Id" = {accountId}
-        FOR NO KEY UPDATE
-        """)
-    .SingleAsync(ct);
-
-if (account.Balance >= amount)
-{
-    account.Balance -= amount;
-    await db.SaveChangesAsync(ct);
-}
-
-await tx.CommitAsync(ct);
-```
-
-### `SKIP LOCKED` (Очередь / Outbox без гонки подов)
-Позволяет воркерам забирать свободные строки, пропуская те, которые уже заблокированы другими подами.
-
-```csharp
-await using var db = await _contextFactory.CreateDbContextAsync(ct);
-await using var tx = await db.Database.BeginTransactionAsync(ct);
+await using var tx = await db.Database.BeginTransactionAsync(ct); // транзакция здесь необходима для работы FOR UPDATE SKIP LOCKED
 
 var events = await db.Database.SqlQuery<EventRow>($"""
     SELECT "Id", "EntityId"
@@ -78,25 +53,16 @@ await tx.CommitAsync(ct);
 Вместо паттерна *«прочитать в C# -> проверить -> записать»* бизнес-правило переносится в один SQL-запрос или схему таблицы.
 
 ### Атомарный `UPDATE` с условием
-PostgreSQL сам накладывает строковую блокировку на время выполнения одного `UPDATE`.
+PostgreSQL сам накладывает строковую блокировку на время выполнения одного `UPDATE`. Если в коде несколько UPDATE или INSERT, то такой вариант уже не защитит от гонок, если не задать транзакцию явно, но даже явно заданная транзакция не гарантия защиты от гонок. Явно заданная транзакция обеспечивает атомарность изменений , но не защищает от гонок
 
 ```csharp
 await using var db = await _contextFactory.CreateDbContextAsync(ct);
-await using var tx = await db.Database.BeginTransactionAsync(ct);
 
 var rowsAffected = await db.Database.ExecuteSqlInterpolatedAsync($"""
     UPDATE public.accounts
     SET "Balance" = "Balance" - {amount}
     WHERE "Id" = {accountId} AND "Balance" >= {amount}
     """, ct);
-
-if (rowsAffected == 0)
-{
-    await tx.RollbackAsync(ct);
-    throw new InvalidOperationException("Недостаточно средств или счет не найден.");
-}
-
-await tx.CommitAsync(ct);
 ```
 
 ### Ограничения `CHECK` и `EXCLUDE`
@@ -122,17 +88,14 @@ CREATE TABLE public.room_bookings (
 **Обработка в C#:**
 ```csharp
 await using var db = await _contextFactory.CreateDbContextAsync(ct);
-await using var tx = await db.Database.BeginTransactionAsync(ct);
 
 try
 {
     db.RoomBookings.Add(new Booking { RoomId = roomId, During = range });
     await db.SaveChangesAsync(ct);
-    await tx.CommitAsync(ct);
 }
 catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: "23P01" or "23514" })
 {
-    await tx.RollbackAsync(ct);
     // 23P01 — нарушение EXCLUDE (интервал занят)
     // 23514 — нарушение CHECK (нарушен инвариант)
 }
@@ -167,60 +130,6 @@ if (!exists)
 
 await tx.CommitAsync(ct);
 ```
-
-### Распределенные блокировки (библиотека `DistributedLock`)
-Используется, когда критическая секция включает походы во внешние API (например, платежный шлюз) и нельзя долго держать открытую транзакцию в БД.
-
-```csharp
-// NuGet: DistributedLock.Postgres (или DistributedLock.Redis)
-var lockProvider = new PostgresDistributedSynchronizationProvider(connectionString);
-
-await using (var handle = await lockProvider.TryAcquireLockAsync($"entity-sync-{entityId}", TimeSpan.FromSeconds(5), ct))
-{
-    if (handle is null)
-    {
-        throw new TimeoutException($"Не удалось захватить блокировку для EntityId={entityId}");
-    }
-
-    // 1. Вызов внешнего API вне транзакции БД
-    var externalData = await _externalClient.GetDataAsync(entityId, ct);
-
-    // 2. Короткая транзакция на запись в БД
-    await using var db = await _contextFactory.CreateDbContextAsync(ct);
-    await using var tx = await db.Database.BeginTransactionAsync(ct);
-    
-    // ... обновление сущностей ...
-    
-    await db.SaveChangesAsync(ct);
-    await tx.CommitAsync(ct);
-}
-```
-
-### Последовательная обработка через `System.Threading.Channels`
-Убирает гонку данных внутри одного инстанса приложения, выстраивая конкурирующие запросы в последовательную очередь в памяти.
-
-```csharp
-public class EntityWorker(
-    Channel<ProcessCommand> channel,
-    IDbContextFactory<ServiceDbContext> contextFactory) : BackgroundService
-{
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        await foreach (var cmd in channel.Reader.ReadAllAsync(stoppingToken))
-        {
-            await using var db = await contextFactory.CreateDbContextAsync(stoppingToken);
-            await using var tx = await db.Database.BeginTransactionAsync(stoppingToken);
-
-            // Обработка идет строго последовательно в одном потоке воркера
-            await ProcessCommandAsync(db, cmd, stoppingToken);
-
-            await tx.CommitAsync(stoppingToken);
-        }
-    }
-}
-```
-
----
 
 ## Краткая шпаргалка по выбору
 
