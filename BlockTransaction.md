@@ -1,6 +1,18 @@
 # Управление конкурентным доступом
 
-Postgres по стандарту имеет три уровня изоляции  `Read Committed `, ` Repeatable Read ` и  `Serializable `, эти три уровня уровня предлагают разную защиту от гонок, но в мире корпоративного программирования есть различные ограничения изменения базы данных в силе дороговизны изменений и их неуместности. Так , например, делать уровень изоляции транзакций БД из  `Read Committed ` в  `Repeatable Read ` или  `Serializable ` для одно метода может быть дорого и архитектурно неуместно.  Вместо перевода транзакций в `Repeatable Read` или `Serializable` , конкурентный доступ можно контролировать точечно поверх стандартного `Read Committed` используя, EF Core и фабрику `IDbContextFactory`.
+## Навигация
+
+* [1. Блокировки на уровне строк](#1-блокировки-на-уровне-строк)
+* [2. Атомарные операции и ограничения БД](#2-атомарные-операции-и-ограничения-бд)
+  * [Атомарный `UPDATE` с условием](#атомарный-update-с-условием)
+  * [Ограничения `CHECK` и `EXCLUDE`](#ограничения-check-и-exclude)
+* [3. Блокировки и очереди на стороне приложения](#3-блокировки-и-очереди-на-стороне-приложения)
+  * [PostgreSQL Advisory Locks](#postgresql-advisory-locks)
+* [Краткая шпаргалка по выбору](#краткая-шпаргалка-по-выбору)
+
+---
+
+Postgres по стандарту имеет три уровня изоляции `Read Committed`, `Repeatable Read` и `Serializable`. Эти три уровня предлагают разную защиту от гонок, но в мире корпоративного программирования есть различные ограничения изменения базы данных в силу дороговизны изменений и их неуместности. Так, например, менять уровень изоляции транзакций БД с `Read Committed` на `Repeatable Read` или `Serializable` для одного метода может быть дорого и архитектурно неуместно. Вместо перевода транзакций в `Repeatable Read` или `Serializable`, конкурентный доступ можно контролировать точечно поверх стандартного `Read Committed`, используя EF Core и фабрику `IDbContextFactory`.
 
 ---
 
@@ -17,7 +29,7 @@ Postgres по стандарту имеет три уровня изоляции
 await using var db = await _contextFactory.CreateDbContextAsync(ct);
 await using var tx = await db.Database.BeginTransactionAsync(ct); // транзакция здесь необходима для работы FOR UPDATE SKIP LOCKED
 
-var events = await db.Database.SqlQuery<EventRow>($"""
+var events = await db.Database.SqlQuery<EventRow>(\$"""
     SELECT "Id", "EntityId"
     FROM event.entity_event
     WHERE "SentDate" IS NULL
@@ -37,7 +49,7 @@ if (events.Count == 0)
 var eventIds = events.Select(e => e.Id).ToArray();
 var now = DateTimeOffset.UtcNow;
 
-await db.Database.ExecuteSqlInterpolatedAsync($"""
+await db.Database.ExecuteSqlInterpolatedAsync(\$"""
     UPDATE event.entity_event
     SET "SentDate" = {now}
     WHERE "Id" = ANY({eventIds})
@@ -53,12 +65,12 @@ await tx.CommitAsync(ct);
 Вместо паттерна *«прочитать в C# -> проверить -> записать»* бизнес-правило переносится в один SQL-запрос или схему таблицы.
 
 ### Атомарный `UPDATE` с условием
-PostgreSQL сам накладывает строковую блокировку на время выполнения одного `UPDATE`. Если в коде несколько UPDATE или INSERT, то такой вариант уже не защитит от гонок, если не задать транзакцию явно, но даже явно заданная транзакция не гарантия защиты от гонок. Явно заданная транзакция обеспечивает атомарность изменений , но не защищает от гонок
+PostgreSQL сам накладывает строковую блокировку на время выполнения одного `UPDATE`. Если в коде несколько `UPDATE` или `INSERT`, то такой вариант уже не защитит от гонок, если не задать транзакцию явно — но даже явно заданная транзакция не гарантия защиты от гонок. Явно заданная транзакция обеспечивает атомарность изменений, но не защищает от гонок.
 
 ```csharp
 await using var db = await _contextFactory.CreateDbContextAsync(ct);
 
-var rowsAffected = await db.Database.ExecuteSqlInterpolatedAsync($"""
+var rowsAffected = await db.Database.ExecuteSqlInterpolatedAsync(\$"""
     UPDATE public.accounts
     SET "Balance" = "Balance" - {amount}
     WHERE "Id" = {accountId} AND "Balance" >= {amount}
@@ -117,7 +129,7 @@ await using var tx = await db.Database.BeginTransactionAsync(ct);
 // Блокируем выполнение для конкретного EntityId до конца транзакции.
 // Другой под с тем же EntityId будет ждать вызова tx.CommitAsync()
 await db.Database.ExecuteSqlInterpolatedAsync(
-    $"SELECT pg_advisory_xact_lock({entityId})", 
+    \$"SELECT pg_advisory_xact_lock({entityId})", 
     ct);
 
 // Безопасно проверяем наличие записи и создаём её без риска дубликатов
